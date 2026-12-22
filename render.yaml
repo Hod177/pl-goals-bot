@@ -1,0 +1,19 @@
+services:
+  - type: worker
+    name: pl-goals-bot
+    env: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.0"
+      - key: FOOTBALL_API_KEY
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHANNELS
+        sync: false
+      - key: CHECK_INTERVAL
+        value: "45"
+      - key: LEAGUE_ID
+        value: "39"
