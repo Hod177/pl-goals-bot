@@ -7,13 +7,15 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: "3.11.0"
-      - key: FOOTBALL_API_KEY
+      - key: PROVIDER
+        value: kickoff
+      - key: KICKOFF_API_KEY
+        sync: false
+      - key: FOOTBALLDATAIO_API_KEY
         sync: false
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: TELEGRAM_CHANNELS
         sync: false
       - key: CHECK_INTERVAL
-        value: "45"
-      - key: LEAGUE_ID
-        value: "39"
+        value: "60"

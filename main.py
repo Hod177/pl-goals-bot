@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
 Premier League Goals Bot
-Posts live Premier League goals to Telegram channels.
+Posts live Premier League goals to Telegram.
 
-Data: API-Football (https://www.api-football.com / api-sports.io)
-League ID 39 = English Premier League
+Providers (set PROVIDER env):
+  kickoff         — KickoffAPI (default, faster live)
+  footballdataio  — Footballdata.io
+  apifootball     — API-Football / API-Sports (needs paid for current season)
 """
 
 from __future__ import annotations
@@ -18,18 +20,25 @@ from typing import Any
 import requests
 
 # ==================== CONFIG ====================
-FOOTBALL_API_KEY = os.getenv("FOOTBALL_API_KEY", "").strip()
+PROVIDER = os.getenv("PROVIDER", "kickoff").strip().lower()
+
+KICKOFF_API_KEY = os.getenv("KICKOFF_API_KEY", "").strip()
+FOOTBALLDATAIO_API_KEY = os.getenv("FOOTBALLDATAIO_API_KEY", "").strip()
+FOOTBALL_API_KEY = os.getenv("FOOTBALL_API_KEY", "").strip()  # API-Football
+
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHANNELS = [
     ch.strip()
     for ch in os.getenv("TELEGRAM_CHANNELS", "").split(",")
     if ch.strip()
 ]
-CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "45"))  # seconds
+CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "60"))
 SEEN_FILE = os.getenv("SEEN_FILE", "seen_goals.json")
-LEAGUE_ID = int(os.getenv("LEAGUE_ID", "39"))  # 39 = Premier League
-SEASON = os.getenv("SEASON", "")  # e.g. 2025 — empty = auto
-API_BASE = os.getenv("API_BASE", "https://v3.football.api-sports.io")
+
+# League ids differ by provider
+# KickoffAPI / API-Football: 39 = Premier League
+# Footballdata.io: 15 = Premier League
+LEAGUE_ID = os.getenv("LEAGUE_ID", "").strip()
 # ================================================
 
 
@@ -53,142 +62,12 @@ def load_seen() -> set[str]:
 
 
 def save_seen(ids: set[str]) -> None:
-    # Keep the last N ids to avoid unbounded growth
     ordered = list(ids)[-500:]
     try:
         with open(SEEN_FILE, "w", encoding="utf-8") as f:
             json.dump({"ids": ordered}, f)
     except OSError as e:
         print(f"[{utc_now()}] Warning: could not save seen file: {e}")
-
-
-def current_season() -> int:
-    if SEASON:
-        return int(SEASON)
-    # PL season year is the year the season starts (Aug)
-    now = datetime.now(timezone.utc)
-    return now.year if now.month >= 8 else now.year - 1
-
-
-def api_get(path: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
-    headers = {
-        "x-apisports-key": FOOTBALL_API_KEY,
-    }
-    url = f"{API_BASE.rstrip('/')}/{path.lstrip('/')}"
-    try:
-        r = requests.get(url, headers=headers, params=params or {}, timeout=25)
-        r.raise_for_status()
-        data = r.json()
-        errors = data.get("errors")
-        if errors:
-            # API returns errors as dict or list depending on plan/status
-            print(f"[{utc_now()}] API errors: {errors}")
-            return None
-        return data
-    except requests.RequestException as e:
-        print(f"[{utc_now()}] API request failed: {e}")
-        return None
-
-
-def fetch_live_fixtures() -> list[dict[str, Any]]:
-    """Live PL fixtures only."""
-    data = api_get(
-        "fixtures",
-        {
-            "league": LEAGUE_ID,
-            "season": current_season(),
-            "live": "all",
-        },
-    )
-    if not data:
-        return []
-    return data.get("response") or []
-
-
-def fetch_fixture_events(fixture_id: int) -> list[dict[str, Any]]:
-    data = api_get("fixtures/events", {"fixture": fixture_id})
-    if not data:
-        return []
-    return data.get("response") or []
-
-
-def goal_event_id(fixture_id: int, event: dict[str, Any]) -> str:
-    """Stable id for a goal event."""
-    time_info = event.get("time") or {}
-    elapsed = time_info.get("elapsed")
-    extra = time_info.get("extra")
-    player = (event.get("player") or {}).get("id") or (event.get("player") or {}).get("name")
-    team = (event.get("team") or {}).get("id") or (event.get("team") or {}).get("name")
-    detail = event.get("detail") or ""
-    return f"{fixture_id}:{elapsed}:{extra}:{player}:{team}:{detail}:{event.get('type')}"
-
-
-def is_goal_event(event: dict[str, Any]) -> bool:
-    if (event.get("type") or "").lower() != "goal":
-        return False
-    detail = (event.get("detail") or "").lower()
-    # Skip missed penalties; count normal, penalty scored, own goal
-    if "missed" in detail:
-        return False
-    return True
-
-
-def format_minute(event: dict[str, Any]) -> str:
-    t = event.get("time") or {}
-    elapsed = t.get("elapsed")
-    extra = t.get("extra")
-    if elapsed is None:
-        return "?"
-    if extra:
-        return f"{elapsed}+{extra}'"
-    return f"{elapsed}'"
-
-
-def format_goal_message(
-    fixture: dict[str, Any],
-    event: dict[str, Any],
-) -> str:
-    teams = fixture.get("teams") or {}
-    home = (teams.get("home") or {}).get("name") or "Home"
-    away = (teams.get("away") or {}).get("name") or "Away"
-    goals = fixture.get("goals") or {}
-    hs = goals.get("home")
-    as_ = goals.get("away")
-    score = f"{hs if hs is not None else '-'} - {as_ if as_ is not None else '-'}"
-
-    team_name = (event.get("team") or {}).get("name") or "Unknown"
-    player_name = (event.get("player") or {}).get("name") or "Unknown"
-    assist_name = (event.get("assist") or {}).get("name")
-    detail = event.get("detail") or "Normal Goal"
-    minute = format_minute(event)
-
-    emoji = "⚽"
-    detail_l = detail.lower()
-    if "penalty" in detail_l:
-        emoji = "🎯"
-    elif "own" in detail_l:
-        emoji = "😱"
-
-    lines = [
-        f"{emoji} <b>GOAL!</b> · Premier League",
-        "",
-        f"<b>{home}</b> {score} <b>{away}</b>",
-        f"⏱ {minute} · {team_name}",
-        f"👤 {player_name}",
-    ]
-    if assist_name:
-        lines.append(f"🅰️ Assist: {assist_name}")
-    if detail and detail.lower() not in ("normal goal", "n/a"):
-        lines.append(f"📌 {detail}")
-
-    status = (fixture.get("fixture") or {}).get("status") or {}
-    elapsed = status.get("elapsed")
-    short = status.get("short") or ""
-    if short:
-        lines.append("")
-        lines.append(f"Match: {short}" + (f" · {elapsed}'" if elapsed is not None else ""))
-
-    return "\n".join(lines)
 
 
 def telegram_post(method: str, payload: dict[str, Any], timeout: int = 20, retries: int = 2) -> tuple[bool, Any]:
@@ -232,33 +111,121 @@ def send_goal(text: str) -> None:
             print(f"[{utc_now()}] ❌ Failed {channel}: {result}")
 
 
-def process_live_matches(seen: set[str]) -> set[str]:
-    fixtures = fetch_live_fixtures()
-    if not fixtures:
-        print(f"[{utc_now()}] No live PL matches")
+def format_goal_message(
+    home: str,
+    away: str,
+    home_score: Any,
+    away_score: Any,
+    minute: str,
+    team_name: str,
+    player_name: str,
+    assist_name: str | None = None,
+    detail: str | None = None,
+    status: str | None = None,
+) -> str:
+    score = f"{home_score if home_score is not None else '-'} - {away_score if away_score is not None else '-'}"
+    emoji = "⚽"
+    d = (detail or "").lower()
+    if "penalty" in d:
+        emoji = "🎯"
+    elif "own" in d:
+        emoji = "😱"
+
+    lines = [
+        f"{emoji} <b>GOAL!</b> · Premier League",
+        "",
+        f"<b>{home}</b> {score} <b>{away}</b>",
+        f"⏱ {minute} · {team_name}",
+        f"👤 {player_name}",
+    ]
+    if assist_name:
+        lines.append(f"🅰️ Assist: {assist_name}")
+    if detail and detail.lower() not in ("normal goal", "n/a", "goal", ""):
+        lines.append(f"📌 {detail}")
+    if status:
+        lines.append("")
+        lines.append(f"Match: {status}")
+    return "\n".join(lines)
+
+
+# -------------------- KickoffAPI --------------------
+
+def kickoff_get(path: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    url = f"https://api.kickoffapi.com{path}"
+    try:
+        r = requests.get(
+            url,
+            headers={"x-api-key": KICKOFF_API_KEY},
+            params=params or {},
+            timeout=25,
+        )
+        if r.status_code == 429:
+            retry = int(r.headers.get("Retry-After", 60))
+            print(f"[{utc_now()}] KickoffAPI rate limit, sleep {retry}s")
+            time.sleep(retry)
+            return None
+        r.raise_for_status()
+        return r.json()
+    except requests.RequestException as e:
+        print(f"[{utc_now()}] KickoffAPI error: {e}")
+        return None
+
+
+def process_kickoff(seen: set[str]) -> set[str]:
+    league = LEAGUE_ID or "39"
+    data = kickoff_get("/api/v2/fixtures", {"live": "all", "league": league, "limit": 50})
+    if not data:
+        print(f"[{utc_now()}] No KickoffAPI response")
         return seen
 
-    print(f"[{utc_now()}] {len(fixtures)} live PL match(es)")
+    fixtures = data.get("data") or []
+    if not fixtures:
+        print(f"[{utc_now()}] No live PL matches (KickoffAPI)")
+        return seen
 
-    for item in fixtures:
-        fixture_meta = item.get("fixture") or {}
-        fixture_id = fixture_meta.get("id")
-        if not fixture_id:
+    print(f"[{utc_now()}] {len(fixtures)} live match(es) via KickoffAPI")
+
+    for fx in fixtures:
+        fid = fx.get("id")
+        if not fid:
             continue
+        home = (fx.get("home") or {}).get("name") or "Home"
+        away = (fx.get("away") or {}).get("name") or "Away"
+        score = fx.get("score") or {}
+        hs, aws = score.get("home"), score.get("away")
+        status = (fx.get("status") or {}).get("short") or ""
+        elapsed = (fx.get("status") or {}).get("elapsed")
+        status_line = f"{status}" + (f" · {elapsed}'" if elapsed is not None else "")
 
-        home = ((item.get("teams") or {}).get("home") or {}).get("name")
-        away = ((item.get("teams") or {}).get("away") or {}).get("name")
-        print(f"  → {home} vs {away} (id={fixture_id})")
+        print(f"  → {home} vs {away} ({fid})")
 
-        events = fetch_fixture_events(int(fixture_id))
-        for event in events:
-            if not is_goal_event(event):
+        events_data = kickoff_get(f"/api/v2/fixtures/{fid}/events")
+        events = (events_data or {}).get("data") or []
+
+        for ev in events:
+            etype = (ev.get("type") or "").lower()
+            if etype not in ("goal",):
                 continue
-            eid = goal_event_id(int(fixture_id), event)
+            detail = ev.get("detail") or ""
+            if "missed" in detail.lower():
+                continue
+
+            t = ev.get("time") or {}
+            elapsed_m = t.get("elapsed")
+            extra = t.get("extra")
+            minute = f"{elapsed_m}+{extra}'" if extra else f"{elapsed_m}'" if elapsed_m is not None else "?"
+
+            team_name = (ev.get("team") or {}).get("name") or "Unknown"
+            player_name = (ev.get("player") or {}).get("name") or "Unknown"
+            assist_name = (ev.get("assist") or {}).get("name")
+
+            eid = f"kickoff:{fid}:{elapsed_m}:{extra}:{player_name}:{team_name}:{detail}"
             if eid in seen:
                 continue
 
-            msg = format_goal_message(item, event)
+            msg = format_goal_message(
+                home, away, hs, aws, minute, team_name, player_name, assist_name, detail, status_line
+            )
             print(f"[{utc_now()}] New goal: {eid}")
             send_goal(msg)
             seen.add(eid)
@@ -268,23 +235,255 @@ def process_live_matches(seen: set[str]) -> set[str]:
     return seen
 
 
+# -------------------- Footballdata.io --------------------
+
+def fdio_get(path: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    url = f"https://footballdata.io/api/v1{path}"
+    try:
+        r = requests.get(
+            url,
+            headers={"Authorization": f"Bearer {FOOTBALLDATAIO_API_KEY}"},
+            params=params or {},
+            timeout=25,
+        )
+        r.raise_for_status()
+        return r.json()
+    except requests.RequestException as e:
+        print(f"[{utc_now()}] Footballdata.io error: {e}")
+        return None
+
+
+def process_footballdataio(seen: set[str]) -> set[str]:
+    # PL league_id on this provider is 15
+    league = LEAGUE_ID or "15"
+    data = fdio_get("/fixtures/live", {"league_id": league})
+    if not data:
+        # try without league filter
+        data = fdio_get("/fixtures/live")
+    if not data:
+        print(f"[{utc_now()}] No Footballdata.io response")
+        return seen
+
+    # Response shapes vary: data may be list or {data: [...]}
+    raw = data.get("data") if isinstance(data, dict) else data
+    if isinstance(raw, dict):
+        fixtures = raw.get("fixtures") or raw.get("matches") or []
+    elif isinstance(raw, list):
+        fixtures = raw
+    else:
+        fixtures = []
+
+    # Filter to Premier League if possible
+    pl_fixtures = []
+    for fx in fixtures:
+        lg = fx.get("league") or fx.get("competition") or {}
+        lg_id = str(lg.get("id") or lg.get("league_id") or fx.get("league_id") or "")
+        lg_name = (lg.get("name") or "").lower()
+        if lg_id in ("15", league) or "premier" in lg_name:
+            pl_fixtures.append(fx)
+        elif not league:
+            pl_fixtures.append(fx)
+
+    if not pl_fixtures and fixtures:
+        # If filter empty but we have live games, use all (user can restrict)
+        pl_fixtures = fixtures
+
+    if not pl_fixtures:
+        print(f"[{utc_now()}] No live PL matches (Footballdata.io)")
+        return seen
+
+    print(f"[{utc_now()}] {len(pl_fixtures)} live match(es) via Footballdata.io")
+
+    for fx in pl_fixtures:
+        fid = fx.get("id") or fx.get("match_id") or fx.get("fixture_id")
+        if not fid:
+            continue
+
+        home_obj = fx.get("home") or fx.get("home_team") or (fx.get("teams") or {}).get("home") or {}
+        away_obj = fx.get("away") or fx.get("away_team") or (fx.get("teams") or {}).get("away") or {}
+        home = home_obj.get("name") if isinstance(home_obj, dict) else str(home_obj or "Home")
+        away = away_obj.get("name") if isinstance(away_obj, dict) else str(away_obj or "Away")
+
+        score = fx.get("score") or fx.get("goals") or {}
+        if isinstance(score, dict):
+            hs = score.get("home") or score.get("fulltime", {}).get("home") if isinstance(score.get("fulltime"), dict) else score.get("home")
+            aws = score.get("away") or score.get("fulltime", {}).get("away") if isinstance(score.get("fulltime"), dict) else score.get("away")
+        else:
+            hs, aws = fx.get("home_score"), fx.get("away_score")
+
+        status = fx.get("status") or fx.get("minute") or ""
+        if isinstance(status, dict):
+            status = status.get("short") or status.get("long") or ""
+
+        print(f"  → {home} vs {away} ({fid})")
+
+        events_data = fdio_get(f"/matches/{fid}/events")
+        if not events_data:
+            events_data = fdio_get(f"/matches/{fid}")
+
+        events = []
+        if isinstance(events_data, dict):
+            inner = events_data.get("data") or events_data
+            if isinstance(inner, dict):
+                events = inner.get("events") or inner.get("goals") or []
+            elif isinstance(inner, list):
+                events = inner
+
+        for ev in events:
+            etype = (ev.get("type") or ev.get("event_type") or "").lower()
+            if "goal" not in etype and etype not in ("g", "goal"):
+                # some APIs mark goals differently
+                if not ev.get("player") and not ev.get("scorer"):
+                    continue
+                if etype and "card" in etype:
+                    continue
+
+            detail = ev.get("detail") or ev.get("description") or "Goal"
+            if "missed" in str(detail).lower():
+                continue
+
+            minute_raw = ev.get("minute") or ev.get("time") or ev.get("elapsed")
+            if isinstance(minute_raw, dict):
+                elapsed_m = minute_raw.get("elapsed")
+                extra = minute_raw.get("extra")
+                minute = f"{elapsed_m}+{extra}'" if extra else f"{elapsed_m}'" if elapsed_m is not None else "?"
+            else:
+                minute = f"{minute_raw}'" if minute_raw is not None else "?"
+
+            team_name = (
+                (ev.get("team") or {}).get("name")
+                if isinstance(ev.get("team"), dict)
+                else ev.get("team_name") or ev.get("team") or "Unknown"
+            )
+            player_name = (
+                (ev.get("player") or {}).get("name")
+                if isinstance(ev.get("player"), dict)
+                else ev.get("player_name") or ev.get("scorer") or "Unknown"
+            )
+            assist = ev.get("assist") or {}
+            assist_name = assist.get("name") if isinstance(assist, dict) else ev.get("assist_name")
+
+            eid = f"fdio:{fid}:{minute}:{player_name}:{team_name}:{detail}"
+            if eid in seen:
+                continue
+
+            msg = format_goal_message(
+                home, away, hs, aws, minute, str(team_name), str(player_name), assist_name, str(detail), str(status)
+            )
+            print(f"[{utc_now()}] New goal: {eid}")
+            send_goal(msg)
+            seen.add(eid)
+            save_seen(seen)
+            time.sleep(1.0)
+
+    return seen
+
+
+# -------------------- API-Football (legacy) --------------------
+
+def apifootball_get(path: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    try:
+        r = requests.get(
+            f"https://v3.football.api-sports.io/{path.lstrip('/')}",
+            headers={"x-apisports-key": FOOTBALL_API_KEY},
+            params=params or {},
+            timeout=25,
+        )
+        r.raise_for_status()
+        data = r.json()
+        if data.get("errors"):
+            print(f"[{utc_now()}] API-Football errors: {data.get('errors')}")
+            return None
+        return data
+    except requests.RequestException as e:
+        print(f"[{utc_now()}] API-Football error: {e}")
+        return None
+
+
+def process_apifootball(seen: set[str]) -> set[str]:
+    from datetime import datetime as dt
+
+    now = dt.now(timezone.utc)
+    season = now.year if now.month >= 8 else now.year - 1
+    league = LEAGUE_ID or "39"
+
+    data = apifootball_get("fixtures", {"league": league, "season": season, "live": "all"})
+    if not data:
+        return seen
+    fixtures = data.get("response") or []
+    if not fixtures:
+        print(f"[{utc_now()}] No live PL matches (API-Football)")
+        return seen
+
+    print(f"[{utc_now()}] {len(fixtures)} live match(es) via API-Football")
+    for item in fixtures:
+        fid = (item.get("fixture") or {}).get("id")
+        if not fid:
+            continue
+        teams = item.get("teams") or {}
+        home = (teams.get("home") or {}).get("name") or "Home"
+        away = (teams.get("away") or {}).get("name") or "Away"
+        goals = item.get("goals") or {}
+        hs, aws = goals.get("home"), goals.get("away")
+        st = (item.get("fixture") or {}).get("status") or {}
+        status_line = f"{st.get('short') or ''}" + (f" · {st.get('elapsed')}'" if st.get("elapsed") is not None else "")
+
+        events_data = apifootball_get("fixtures/events", {"fixture": fid})
+        events = (events_data or {}).get("response") or []
+        for ev in events:
+            if (ev.get("type") or "").lower() != "goal":
+                continue
+            detail = ev.get("detail") or ""
+            if "missed" in detail.lower():
+                continue
+            t = ev.get("time") or {}
+            elapsed_m, extra = t.get("elapsed"), t.get("extra")
+            minute = f"{elapsed_m}+{extra}'" if extra else f"{elapsed_m}'" if elapsed_m is not None else "?"
+            team_name = (ev.get("team") or {}).get("name") or "Unknown"
+            player_name = (ev.get("player") or {}).get("name") or "Unknown"
+            assist_name = (ev.get("assist") or {}).get("name")
+            eid = f"apifb:{fid}:{elapsed_m}:{extra}:{player_name}:{team_name}:{detail}"
+            if eid in seen:
+                continue
+            msg = format_goal_message(home, away, hs, aws, minute, team_name, player_name, assist_name, detail, status_line)
+            print(f"[{utc_now()}] New goal: {eid}")
+            send_goal(msg)
+            seen.add(eid)
+            save_seen(seen)
+            time.sleep(1.0)
+    return seen
+
+
 def main() -> None:
     print("=" * 56)
     print("⚽ Premier League Goals Bot")
+    print(f"Provider: {PROVIDER}")
     print("=" * 56)
-    print(f"League ID: {LEAGUE_ID} | Season: {current_season()}")
     print(f"Channels: {TELEGRAM_CHANNELS or '(none)'}")
     print(f"Poll every {CHECK_INTERVAL}s")
     print("=" * 56)
 
-    if not FOOTBALL_API_KEY:
-        print("❌ Missing FOOTBALL_API_KEY")
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHANNELS:
+        print("❌ Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHANNELS")
         return
-    if not TELEGRAM_BOT_TOKEN:
-        print("❌ Missing TELEGRAM_BOT_TOKEN")
-        return
-    if not TELEGRAM_CHANNELS:
-        print("❌ Missing TELEGRAM_CHANNELS (comma-separated chat ids or @names)")
+
+    if PROVIDER == "kickoff":
+        if not KICKOFF_API_KEY:
+            print("❌ Set KICKOFF_API_KEY (get free key at https://kickoffapi.com)")
+            return
+        worker = process_kickoff
+    elif PROVIDER in ("footballdataio", "fdio", "footballdata"):
+        if not FOOTBALLDATAIO_API_KEY:
+            print("❌ Set FOOTBALLDATAIO_API_KEY (https://footballdata.io)")
+            return
+        worker = process_footballdataio
+    elif PROVIDER in ("apifootball", "api-football", "apisports"):
+        if not FOOTBALL_API_KEY:
+            print("❌ Set FOOTBALL_API_KEY")
+            return
+        worker = process_apifootball
+    else:
+        print(f"❌ Unknown PROVIDER={PROVIDER}. Use: kickoff | footballdataio | apifootball")
         return
 
     seen = load_seen()
@@ -292,7 +491,7 @@ def main() -> None:
 
     while True:
         try:
-            seen = process_live_matches(seen)
+            seen = worker(seen)
         except Exception as e:
             print(f"[{utc_now()}] Error in main loop: {e}")
         time.sleep(CHECK_INTERVAL)
